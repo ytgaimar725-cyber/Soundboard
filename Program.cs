@@ -1,13 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
-using System.Windows.Media;
 
 namespace SoundboardApp;
 
@@ -28,10 +26,12 @@ public sealed class SoundEntry
     public string FilePath { get; set; } = "";
 }
 
-internal sealed class ActivePlayer
+internal sealed class MciClip
 {
-    public MediaPlayer Player { get; }
-    public ActivePlayer(MediaPlayer player) => Player = player;
+    public string Alias { get; }
+    public bool IsPaused { get; set; }
+
+    public MciClip(string alias) => Alias = alias;
 }
 
 public sealed class MainForm : Form
@@ -54,6 +54,9 @@ public sealed class MainForm : Form
     [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
     private static extern uint waveOutGetDevCaps(IntPtr uDeviceID, ref WAVEOUTCAPS pwoc, uint cbwoc);
 
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+    private static extern int mciSendString(string command, StringBuilder? returnValue, int returnLength, IntPtr winHandle);
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct WAVEOUTCAPS
     {
@@ -73,7 +76,7 @@ public sealed class MainForm : Form
     private readonly string _iniPath;
 
     private readonly List<SoundEntry> _entries = new();
-    private readonly List<ActivePlayer> _activePlayers = new();
+    private readonly List<MciClip> _activeClips = new();
     private readonly Dictionary<int, SoundEntry> _hotkeyMap = new();
     private readonly List<string> _devices;
 
@@ -95,6 +98,7 @@ public sealed class MainForm : Form
     private readonly Button _playBtn;
     private SettingsForm? _settingsForm;
     private int _nextHotkeyId = 1;
+    private int _aliasCounter = 1;
 
     public MainForm()
     {
@@ -137,6 +141,7 @@ public sealed class MainForm : Form
         _volSlider.ValueChanged += (_, _) =>
         {
             _masterVolume = _volSlider.Value;
+            ApplyVolumesToClips();
             SaveSettings();
         };
 
@@ -367,52 +372,89 @@ public sealed class MainForm : Form
             StopAllSounds();
 
         double masterFactor = _masterVolume / 100.0;
-        double vol1 = Math.Clamp((_firstVolume / 100.0) * masterFactor, 0.0, 1.0);
+        int vol1 = (int)Math.Clamp((_firstVolume / 100.0) * masterFactor * 1000, 0, 1000);
         if (vol1 > 0)
-            SpawnPlayer(path, vol1);
+            SpawnMciClip(path, vol1);
 
-        double vol2 = Math.Clamp((_secondVolume / 100.0) * masterFactor, 0.0, 1.0);
+        int vol2 = (int)Math.Clamp((_secondVolume / 100.0) * masterFactor * 1000, 0, 1000);
         if (!string.Equals(_firstDevice, _secondDevice, StringComparison.OrdinalIgnoreCase) && vol2 > 0)
-            SpawnPlayer(path, vol2);
+            SpawnMciClip(path, vol2);
     }
 
-    private void SpawnPlayer(string filePath, double volume)
+    private void SpawnMciClip(string filePath, int mciVolume)
     {
-        var player = new MediaPlayer
-        {
-            Volume = volume
-        };
-        player.Open(new Uri(filePath));
-        player.Play();
+        CleanupFinishedClips();
+        string alias = $"snd_{_aliasCounter++}";
+        string quotedPath = filePath.Replace("\"", "");
 
-        var active = new ActivePlayer(player);
-        _activePlayers.Add(active);
-        player.MediaEnded += (_, _) =>
+        int errOpen = mciSendString($"open \"{quotedPath}\" alias {alias}", null, 0, IntPtr.Zero);
+        if (errOpen != 0)
+            return;
+
+        mciSendString($"setaudio {alias} volume to {mciVolume}", null, 0, IntPtr.Zero);
+        int errPlay = mciSendString($"play {alias}", null, 0, IntPtr.Zero);
+        if (errPlay != 0)
         {
-            player.Close();
-            _activePlayers.Remove(active);
-        };
+            mciSendString($"close {alias}", null, 0, IntPtr.Zero);
+            return;
+        }
+
+        _activeClips.Add(new MciClip(alias));
+    }
+
+    private void CleanupFinishedClips()
+    {
+        var sb = new StringBuilder(64);
+        for (int i = _activeClips.Count - 1; i >= 0; i--)
+        {
+            var clip = _activeClips[i];
+            if (clip.IsPaused)
+                continue;
+            sb.Clear();
+            mciSendString($"status {clip.Alias} mode", sb, sb.Capacity, IntPtr.Zero);
+            string mode = sb.ToString().Trim();
+            if (string.Equals(mode, "stopped", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(mode))
+            {
+                mciSendString($"close {clip.Alias}", null, 0, IntPtr.Zero);
+                _activeClips.RemoveAt(i);
+            }
+        }
+    }
+
+    private void ApplyVolumesToClips()
+    {
+        double masterFactor = _masterVolume / 100.0;
+        int vol1 = (int)Math.Clamp((_firstVolume / 100.0) * masterFactor * 1000, 0, 1000);
+        foreach (var clip in _activeClips)
+        {
+            mciSendString($"setaudio {clip.Alias} volume to {vol1}", null, 0, IntPtr.Zero);
+        }
     }
 
     private void StopAllSounds()
     {
-        foreach (var ap in _activePlayers.ToList())
+        foreach (var clip in _activeClips)
         {
-            try { ap.Player.Stop(); ap.Player.Close(); } catch { }
+            mciSendString($"stop {clip.Alias}", null, 0, IntPtr.Zero);
+            mciSendString($"close {clip.Alias}", null, 0, IntPtr.Zero);
         }
-        _activePlayers.Clear();
+        _activeClips.Clear();
     }
 
     private void PauseOrResumeSounds()
     {
-        foreach (var ap in _activePlayers)
+        foreach (var clip in _activeClips)
         {
-            try
+            if (!clip.IsPaused)
             {
-                if (ap.Player.CanPause)
-                    ap.Player.Pause();
+                mciSendString($"pause {clip.Alias}", null, 0, IntPtr.Zero);
+                clip.IsPaused = true;
             }
-            catch { }
+            else
+            {
+                mciSendString($"resume {clip.Alias}", null, 0, IntPtr.Zero);
+                clip.IsPaused = false;
+            }
         }
     }
 
@@ -554,6 +596,7 @@ public sealed class MainForm : Form
                 _secondDevice = dev2;
                 _firstVolume = vol1;
                 _secondVolume = vol2;
+                ApplyVolumesToClips();
                 SaveSettings();
             });
         _settingsForm.Show(this);
